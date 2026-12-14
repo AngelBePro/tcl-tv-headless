@@ -2,10 +2,11 @@
 
 set -l REPO_DIR "$HOME/tcl-tv-headless"
 set -l TV_ADDR "192.168.0.140:5555"
-set -l DB "/data/data/com.android.providers.tv/databases/tv.db"
 set -l M3U_OUT "$HOME/tv.m3u"
 set -l BUILD_ROOT "/tmp/tv_headless"
 set -l OUT_DIR "$BUILD_ROOT/out"
+set -l LOCAL_DB "$BUILD_ROOT/tv.db"
+set -l GEN_PY "$BUILD_ROOT/generate_m3u.py"
 
 set -l D8 (find "$HOME/Android/Sdk/build-tools" /opt/android-sdk/build-tools -name d8 2>/dev/null | head -n 1)
 if test -z "$D8"
@@ -13,7 +14,7 @@ if test -z "$D8"
     exit 1
 end
 
-rm -rf "$OUT_DIR" "$BUILD_ROOT/classes.dex"
+rm -rf "$OUT_DIR" "$BUILD_ROOT/classes.dex" "$LOCAL_DB" "$GEN_PY"
 mkdir -p "$OUT_DIR"
 
 echo "Compiling HeadlessTuner.java..."
@@ -35,25 +36,36 @@ echo "Connecting to $TV_ADDR..."
 adb connect "$TV_ADDR" >/dev/null 2>&1
 adb -s "$TV_ADDR" push "$BUILD_ROOT/classes.dex" /data/local/tmp/HeadlessTuner.dex; or exit 1
 
-echo "Generating $M3U_OUT from tv.db..."
-set -l query 'SELECT display_number, display_name, _id FROM channels WHERE input_id = "com.tcl.tvinput/.TunerInputService/HW2" AND display_number != "" ORDER BY CAST(display_number AS INTEGER);'
-set -l rows (adb -s "$TV_ADDR" shell "/data/local/tmp/ghostlock_tcl --su -c 'sqlite3 -separator \"|\" $DB \"$query\"'")
+echo "Pulling tv.db from TV..."
+adb -s "$TV_ADDR" shell "/data/local/tmp/ghostlock_tcl --su -c 'cp /data/data/com.android.providers.tv/databases/tv.db /data/local/tmp/tv.db && chmod 644 /data/local/tmp/tv.db'"; or exit 1
+adb -s "$TV_ADDR" pull /data/local/tmp/tv.db "$LOCAL_DB"; or exit 1
+adb -s "$TV_ADDR" shell "/data/local/tmp/ghostlock_tcl --su -c 'rm -f /data/local/tmp/tv.db'" >/dev/null 2>&1
 
-if test (count $rows) -eq 0
-    echo "Error: No DVB-C channels returned from tv.db"
+python3 -c '
+import sqlite3, sys
+conn = sqlite3.connect("/tmp/tv_headless/tv.db")
+rows = conn.execute(
+    "SELECT display_number, display_name, _id FROM channels "
+    "WHERE input_id = '\''com.tcl.tvinput/.TunerInputService/HW2'\'' "
+    "AND display_number IS NOT NULL AND display_number != '\'''\'' "
+    "ORDER BY CAST(display_number AS INTEGER)"
+).fetchall()
+conn.close()
+lines = ["#EXTM3U"]
+for chno, name, cid in rows:
+    lines.append(f"#EXTINF:-1 tvg-chno=\"{chno}\",{chno}. {name}")
+    lines.append(f"http://127.0.0.1:8899/tune/{cid}")
+with open("/home/angelbepro/tv.m3u", "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+print(f"Wrote {len(rows)} DVB-C channels to /home/angelbepro/tv.m3u")
+sys.exit(0 if rows else 1)
+'
+set -l py_status $status
+rm -f "$LOCAL_DB"
+if test "$py_status" -ne 0
+    echo "Error: No DVB-C channels written to $M3U_OUT"
     exit 1
 end
-
-printf "#EXTM3U\n" > "$M3U_OUT"
-for row in $rows
-    set -l clean (string trim -- $row)
-    test -z "$clean"; and continue
-    set -l parts (string split "|" -- $clean)
-    if test (count $parts) -ge 3
-        printf "#EXTINF:-1 tvg-chno=\"%s\",%s. %s\nhttp://127.0.0.1:8899/tune/%s\n" "$parts[1]" "$parts[1]" "$parts[2]" "$parts[3]" >> "$M3U_OUT"
-    end
-end
-echo "Wrote DVB-C channels to $M3U_OUT"
 
 echo "Restarting tcl-tv-pipe.service..."
 systemctl --user restart tcl-tv-pipe.service
