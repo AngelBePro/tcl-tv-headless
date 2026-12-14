@@ -1,0 +1,8 @@
+*.dex
+*.class
+*.jar
+out/
+tv.m3u
+__pycache__/
+*.pyc
+.DS_Store

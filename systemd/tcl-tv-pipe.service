@@ -1,0 +1,12 @@
+[Unit]
+Description=TCL TV Headless Stream & HTTP Tuner Service
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/tv_bridge.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
